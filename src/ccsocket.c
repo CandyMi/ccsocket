@@ -1417,7 +1417,7 @@ ccsocket_sendf_state_t ccsocket_sendfile(ccsocket_t s, int fd)
   if (eof == -1)
     return CC_SENDERROR;
   lseek(fd, offset, SEEK_SET);
-  do {
+  while (offset < eof) {
     off_t wsize = 0; int r;
     { int _e = 128; do {
     #if defined(__APPLE__)
@@ -1427,15 +1427,30 @@ ccsocket_sendf_state_t ccsocket_sendfile(ccsocket_t s, int fd)
     #endif
       if (r != SOCKET_ERROR) break;
       if (!ccsocket_is_errno(EINTR)) break;
+      if (wsize > 0) {            /* partial transfer before EINTR */
+        offset += wsize;
+        lseek(fd, offset, SEEK_SET);
+        wsize = 0;
+        if (offset >= eof)
+          return CC_SENDALL;
+      }
     } while (--_e > 0); }
     if (r == SOCKET_ERROR) {
-      return ccsocket_is_errno(EWOULDBLOCK) ? CC_SENDWAIT : CC_SENDERROR;
+      ccsocket_sendf_state_t st =
+        ccsocket_is_errno(EWOULDBLOCK) ? CC_SENDWAIT : CC_SENDERROR;
+      if (wsize > 0) {            /* partial transfer before error */
+        lseek(fd, offset + wsize, SEEK_SET);
+        offset += wsize;
+        if (offset >= eof)
+          return CC_SENDALL;
+      }
+      return st;
     }
     if (wsize <= 0)               /* file shrank under us — bail */
       return CC_SENDERROR;
     lseek(fd, offset + wsize, SEEK_SET);
     offset += wsize;
-  } while (offset < eof);
+  }
   return CC_SENDALL;
 #elif defined(__linux__) || defined(__sun__)
   off_t offset = lseek(fd, 0, SEEK_CUR);
@@ -1445,6 +1460,8 @@ ccsocket_sendf_state_t ccsocket_sendfile(ccsocket_t s, int fd)
   if (eof == -1)
     return CC_SENDERROR;
   lseek(fd, offset, SEEK_SET);
+  if (offset >= eof)
+    return CC_SENDALL;
   do {
     off_t wsize; { int _e = 128; do {
       wsize = sendfile(s, fd, &offset, eof - offset);

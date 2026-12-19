@@ -5,6 +5,8 @@
  *   - ccsocket_sendfile sends the full contents of a file over a socket
  *   - The received data matches the original file content byte-for-byte
  *   - Returns CC_SENDALL on completion
+ *   - Non-blocking partial sends resume correctly across CC_SENDWAIT retries
+ *   - Calling ccsocket_sendfile at EOF returns CC_SENDALL
  *
  * Strategy: write known content to a temp file, sendfile() it through a
  * socketpair, recv() on the other end, compare.
@@ -109,6 +111,81 @@ int main(void)
     /* --- Cleanup --- */
     ccsocket_close(sv[0]);
     ccsocket_close(sv[1]);
+
+    /* --- Non-blocking partial sendfile retry (CC_SENDWAIT) --- */
+    const size_t big_len = 64 * 1024;
+    char *big = malloc(big_len);
+    assert(big);
+    for (size_t i = 0; i < big_len; i++)
+        big[i] = (char)(i % 251);
+
+    FILE *bf = tmpfile();
+    if (!bf) {
+        printf("SKIP: tmpfile() failed — file system may be read-only\n");
+        free(big);
+        return 0;
+    }
+    assert(fwrite(big, 1, big_len, bf) == big_len);
+    rewind(bf);
+#if defined(_WIN32)
+    int bfd = _fileno(bf);
+#else
+    int bfd = fileno(bf);
+#endif
+    assert(bfd >= 0);
+
+    ccsocket_t nv[2];
+    assert(ccsocketpair(nv, CC_NOFLAG));
+    int sbuf = 4096;
+#if defined(_WIN32)
+    setsockopt((SOCKET)nv[0], SOL_SOCKET, SO_SNDBUF,
+               (const char *)&sbuf, (int)sizeof(sbuf));
+#else
+    setsockopt(nv[0], SOL_SOCKET, SO_SNDBUF, &sbuf, (socklen_t)sizeof(sbuf));
+#endif
+    assert(ccsocket_set_nonblock(nv[0], true));
+    assert(ccsocket_set_nonblock(nv[1], true));
+
+    char *big_rx = malloc(big_len);
+    assert(big_rx);
+    size_t big_got = 0;
+    int niter = 0;
+    ccsocket_sendf_state_t nst;
+    do {
+        nst = ccsocket_sendfile(nv[0], bfd);
+        niter++;
+        assert(niter < 100000);
+        for (;;) {
+            int rr = 0;
+            ccsocket_stcode_t rs = ccsocket_recv(
+                nv[1], big_rx + big_got, big_len - big_got, &rr);
+            if (rs != CC_OPCODE_OK || rr <= 0)
+                break;
+            big_got += (size_t)rr;
+        }
+    } while (nst == CC_SENDWAIT);
+
+    while (big_got < big_len) {
+        int rr = 0;
+        ccsocket_stcode_t rs = ccsocket_recv(
+            nv[1], big_rx + big_got, big_len - big_got, &rr);
+        if (rs != CC_OPCODE_OK || rr <= 0)
+            break;
+        big_got += (size_t)rr;
+    }
+
+    assert(nst == CC_SENDALL);
+    assert(big_got == big_len);
+    assert(memcmp(big_rx, big, big_len) == 0);
+    assert(ccsocket_sendfile(nv[0], bfd) == CC_SENDALL); /* already at EOF */
+    printf("  non-blocking sendfile: %d iterations, %zu bytes PASS\n",
+           niter, big_got);
+
+    ccsocket_close(nv[0]);
+    ccsocket_close(nv[1]);
+    fclose(bf);
+    free(big);
+    free(big_rx);
 
     printf("=== sendfile test PASSED ===\n");
     return 0;
